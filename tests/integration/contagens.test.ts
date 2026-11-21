@@ -4,15 +4,15 @@ import { prisma } from "@/lib/db";
 import type { UsuarioAtual } from "@/lib/auth";
 import { NaoAutorizado, NaoEncontrado, RegraDeNegocio, Validacao } from "@/lib/erros";
 import {
+  CATEGORIA_OFERTA_CULTO,
   DENOMINACOES,
   calcularTotal,
   listarContagens,
   obterContagem,
   registrarContagem,
-  valorEsperado,
 } from "@/lib/services/contagens";
 import { saldoDaConta, saldoPorConta } from "@/lib/services/resumo";
-import { cancelarLancamento, criarLancamento, darBaixa, type DadosLancamento } from "@/lib/services/lancamentos";
+import { criarLancamento, type DadosLancamento } from "@/lib/services/lancamentos";
 import { criarTransferencia } from "@/lib/services/transferencias";
 import { criarConta, definirContaAtiva } from "@/lib/services/cadastros";
 import { instalar } from "@/lib/services/instalacao";
@@ -36,6 +36,7 @@ let eventos: UsuarioAtual;
 let caixa: Conta;
 let banco: Conta;
 let oferta: Categoria;
+let ofertaCulto: Categoria;
 let agua: Categoria;
 
 beforeEach(async () => {
@@ -57,6 +58,9 @@ beforeEach(async () => {
   caixa = await prisma.conta.findFirstOrThrow({ where: { nome: "Caixa" } });
   banco = await criarConta(admin, { nome: "Banco", tipo: "BANCO", saldoInicial: "0" });
   oferta = await prisma.categoria.findFirstOrThrow({ where: { nome: "Oferta", tipo: "ENTRADA" } });
+  ofertaCulto = await prisma.categoria.create({
+    data: { nome: CATEGORIA_OFERTA_CULTO, tipo: "ENTRADA", nominal: false, ativa: true },
+  });
   agua = await prisma.categoria.findFirstOrThrow({ where: { nome: "Água", tipo: "SAIDA" } });
 });
 
@@ -136,58 +140,11 @@ describe("saldoDaConta", () => {
   });
 });
 
-describe("valorEsperado", () => {
-  it("CULTO soma só entradas realizadas do dia e da conta", async () => {
-    await criarLancamento(tesoureiro, lanc({ valor: "100,00" }));
-    await criarLancamento(tesoureiro, lanc({ valor: "25,50" }));
-    // ignorados
-    await criarLancamento(tesoureiro, lanc({ tipo: "SAIDA", categoriaId: agua.id, valor: "10,00" }));
-    await criarLancamento(tesoureiro, lanc({ realizado: false, dataRealizacao: undefined, valor: "7,00" }));
-    const cancelado = await criarLancamento(tesoureiro, lanc({ valor: "8,00" }));
-    await cancelarLancamento(tesoureiro, cancelado.id, "erro");
-    await criarLancamento(tesoureiro, lanc({ contaId: banco.id, valor: "9,00" }));
-    await criarLancamento(tesoureiro, lanc({ dataRealizacao: "11/03/2026", valor: "11,00" }));
-    // previsto de outro dia baixado no dia conta
-    const baixado = await criarLancamento(tesoureiro, lanc({ realizado: false, dataRealizacao: undefined, dataVencimento: "01/03/2026", valor: "1,00" }));
-    await darBaixa(tesoureiro, baixado.id, "10/03/2026");
-
-    const v = await valorEsperado(pastor, { modo: "CULTO", contaId: caixa.id, data: "10/03/2026" });
-    expect(v.toFixed(2)).toBe("126.50");
-  });
-
-  it("CULTO sem data usa hoje", async () => {
-    const hoje = hojeSP();
-    const dd = `${String(hoje.getUTCDate()).padStart(2, "0")}/${String(hoje.getUTCMonth() + 1).padStart(2, "0")}/${hoje.getUTCFullYear()}`;
-    await criarLancamento(tesoureiro, lanc({ dataVencimento: dd, dataRealizacao: dd, valor: "42,00" }));
-    expect((await valorEsperado(tesoureiro, { modo: "CULTO", contaId: caixa.id })).toFixed(2)).toBe("42.00");
-  });
-
-  it("CAIXA = saldo atual da conta (igual a saldoPorConta)", async () => {
-    await criarLancamento(tesoureiro, lanc({ valor: "50,00" }));
-    await criarLancamento(tesoureiro, lanc({ tipo: "SAIDA", categoriaId: agua.id, valor: "20,00" }));
-    await criarTransferencia(tesoureiro, { contaOrigemId: caixa.id, contaDestinoId: banco.id, valor: "30,00", data: "11/03/2026" });
-    const saldo = (await saldoPorConta(admin)).find((s) => s.contaId === caixa.id)!.saldo;
-    const v = await valorEsperado(tesoureiro, { modo: "CAIXA", contaId: caixa.id });
-    expect(v.toFixed(2)).toBe(saldo.toFixed(2));
-    expect(v.toFixed(2)).toBe("100.00");
-  });
-
-  it("exige financeiro.ver e valida modo/data", async () => {
-    await expect(valorEsperado(eventos, { modo: "CAIXA", contaId: caixa.id })).rejects.toBeInstanceOf(NaoAutorizado);
-    await expect(valorEsperado(null, { modo: "CAIXA", contaId: caixa.id })).rejects.toBeInstanceOf(NaoAutorizado);
-    await expect(valorEsperado(tesoureiro, { modo: "XX" as never, contaId: caixa.id })).rejects.toBeInstanceOf(Validacao);
-    const e = await falha(valorEsperado(tesoureiro, { modo: "CULTO", contaId: caixa.id, data: "01/01/2099" }));
-    expect(e).toBeInstanceOf(Validacao);
-    expect({ campo: e.campo, regra: e.regra }).toEqual({ campo: "data", regra: "futura" });
-    await expect(valorEsperado(tesoureiro, { modo: "CAIXA", contaId: "nao-existe" })).rejects.toBeInstanceOf(NaoEncontrado);
-  });
-});
-
 describe("registrarContagem", () => {
-  const itensDe = (pares: [number, number][]) => pares.map(([denominacaoCentavos, quantidade]) => ({ denominacaoCentavos, quantidade }));
+  const itensDe = (pares: [number, number][]) =>
+    pares.map(([denominacaoCentavos, quantidade]) => ({ denominacaoCentavos, quantidade }));
 
-  it("contagem que bate dispensa observação; grava itens > 0, log e métrica", async () => {
-    await criarLancamento(tesoureiro, lanc({ valor: "125,50" }));
+  it("registra espécie, grava itens > 0, log, métrica e cria lançamento de entrada em Oferta de Culto", async () => {
     const c = await registrarContagem(tesoureiro, {
       modo: "CULTO",
       contaId: caixa.id,
@@ -201,10 +158,7 @@ describe("registrarContagem", () => {
       ]),
     });
     expect(c.totalContado.toFixed(2)).toBe("125.50");
-    expect(c.esperado.toFixed(2)).toBe("125.50");
-    expect(c.diferenca.toFixed(2)).toBe("0.00");
-    expect(c.observacao).toBeNull();
-    expect(c.modo).toBe("CULTO");
+    expect(c.totalPix.toFixed(2)).toBe("0.00");
     expect(dataISO(c.data)).toBe("2026-03-10");
     expect(c.criadoPorId).toBe(tesoureiro.id);
 
@@ -216,71 +170,59 @@ describe("registrarContagem", () => {
       [50, 1],
     ]);
 
+    const lancamento = await prisma.lancamento.findFirstOrThrow({
+      where: { categoriaId: ofertaCulto.id, contaId: caixa.id },
+    });
+    expect(lancamento.valor.toFixed(2)).toBe("125.50");
+    expect(lancamento.tipo).toBe("ENTRADA");
+    expect(lancamento.status).toBe("REALIZADO");
+
     const logs = await prisma.log.findMany({ where: { entidadeId: c.id } });
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({
       acao: "REGISTROU_CONTAGEM",
       entidade: "Contagem",
       usuarioId: tesoureiro.id,
-      valorNovo: "Espécie R$ 125,50 · Pix R$ 0,00 · Esperado R$ 125,50 · Diferença R$ 0,00",
+      valorNovo: "Espécie R$ 125,50 · Pix R$ 0,00 · Total lançado R$ 125,50",
     });
 
     const ev = await prisma.eventoUso.findFirstOrThrow({ where: { evento: "contagem_registrada" } });
     expect(ev.propriedades).toEqual({ modo: "CULTO", divergente: false });
   });
 
-  it("divergente sem observação → Validacao; com observação grava diferença negativa", async () => {
+  it("não exige observação mesmo quando o valor difere de lançamentos anteriores", async () => {
     await criarLancamento(tesoureiro, lanc({ valor: "130,00" }));
-    const dados = { modo: "CULTO" as const, contaId: caixa.id, data: "10/03/2026", itens: itensDe([[10000, 1]]) };
-    const e = await falha(registrarContagem(tesoureiro, dados));
-    expect(e).toBeInstanceOf(Validacao);
-    expect({ campo: e.campo, regra: e.regra }).toEqual({ campo: "observacao", regra: "obrigatorio_divergencia" });
-    expect(await falha(registrarContagem(tesoureiro, { ...dados, observacao: "   " }))).toBeInstanceOf(Validacao);
-    expect(await prisma.contagemCaixa.count()).toBe(0);
-    expect(await prisma.log.count({ where: { entidade: "Contagem" } })).toBe(0);
-
-    const c = await registrarContagem(tesoureiro, { ...dados, observacao: " R$ 30 de troco devolvido " });
-    expect(c.diferenca.toFixed(2)).toBe("-30.00");
-    expect(c.observacao).toBe("R$ 30 de troco devolvido");
-    const lg = await prisma.log.findFirstOrThrow({ where: { entidadeId: c.id } });
-    expect(lg.valorNovo).toBe("Espécie R$ 100,00 · Pix R$ 0,00 · Esperado R$ 130,00 · Diferença -R$ 30,00");
-    const ev = await prisma.eventoUso.findFirstOrThrow({ where: { evento: "contagem_registrada" } });
-    expect(ev.propriedades).toEqual({ modo: "CULTO", divergente: true });
+    const c = await registrarContagem(tesoureiro, {
+      modo: "CULTO",
+      contaId: caixa.id,
+      data: "10/03/2026",
+      itens: itensDe([[10000, 1]]),
+    });
+    expect(c.totalContado.toFixed(2)).toBe("100.00");
+    expect(c.observacao).toBeNull();
   });
 
-  it("CAIXA usa o saldo atual e grava a data de hoje", async () => {
-    await criarLancamento(tesoureiro, lanc({ valor: "50,00" }));
+  it("usa a data de hoje quando a data não é informada", async () => {
     const c = await registrarContagem(tesoureiro, {
-      modo: "CAIXA",
+      modo: "CULTO",
       contaId: caixa.id,
       itens: itensDe([
         [10000, 1],
         [5000, 1],
       ]),
     });
-    expect(c.esperado.toFixed(2)).toBe("150.00");
-    expect(c.diferenca.toFixed(2)).toBe("0.00");
+    expect(c.totalContado.toFixed(2)).toBe("150.00");
     expect(dataISO(c.data)).toBe(dataISO(hojeSP()));
   });
 
-  it("Pastor e Eventos → NaoAutorizado", async () => {
-    const d = { modo: "CAIXA" as const, contaId: caixa.id, itens: itensDe([[10000, 1]]) };
+  it("Pastor, Eventos e anônimo → NaoAutorizado", async () => {
+    const d = { modo: "CULTO" as const, contaId: caixa.id, data: "10/03/2026", itens: itensDe([[10000, 1]]) };
     await expect(registrarContagem(pastor, d)).rejects.toBeInstanceOf(NaoAutorizado);
     await expect(registrarContagem(eventos, d)).rejects.toBeInstanceOf(NaoAutorizado);
     await expect(registrarContagem(null, d)).rejects.toBeInstanceOf(NaoAutorizado);
   });
 
-  it("esperado gravado não muda após novo lançamento", async () => {
-    const c = await registrarContagem(tesoureiro, { modo: "CAIXA", contaId: caixa.id, itens: itensDe([[10000, 1]]) });
-    await criarLancamento(tesoureiro, lanc({ valor: "500,00" }));
-    const depois = await obterContagem(pastor, c.id);
-    expect(depois.esperado.toFixed(2)).toBe("100.00");
-    expect(depois.diferenca.toFixed(2)).toBe("0.00");
-  });
-
-  it("Pix fica separado da espécie: não entra na diferença e não vira lançamento", async () => {
-    await criarLancamento(tesoureiro, lanc({ valor: "100,00" }));
-    const lancamentosAntes = await prisma.lancamento.count();
+  it("soma espécie + Pix e cria lançamento de entrada com o valor total", async () => {
     const c = await registrarContagem(tesoureiro, {
       modo: "CULTO",
       contaId: caixa.id,
@@ -290,26 +232,32 @@ describe("registrarContagem", () => {
     });
     expect(c.totalContado.toFixed(2)).toBe("100.00");
     expect(c.totalPix.toFixed(2)).toBe("62.60");
-    expect(c.diferenca.toFixed(2)).toBe("0.00");
-    expect(await prisma.lancamento.count()).toBe(lancamentosAntes);
+
+    const lancamento = await prisma.lancamento.findFirstOrThrow({
+      where: { categoriaId: ofertaCulto.id, contaId: caixa.id },
+    });
+    expect(lancamento.valor.toFixed(2)).toBe("162.60");
+    expect(lancamento.tipo).toBe("ENTRADA");
+    expect(lancamento.status).toBe("REALIZADO");
 
     const d = await obterContagem(pastor, c.id);
     expect(d.totalPix.toFixed(2)).toBe("62.60");
     expect(d.pix.map((p) => p.toFixed(2))).toEqual(["50.00", "12.50", "0.10"]);
     const lg = await prisma.log.findFirstOrThrow({ where: { entidadeId: c.id } });
-    expect(lg.valorNovo).toBe("Espécie R$ 100,00 · Pix R$ 62,60 · Esperado R$ 100,00 · Diferença R$ 0,00");
+    expect(lg.valorNovo).toBe("Espécie R$ 100,00 · Pix R$ 62,60 · Total lançado R$ 162,60");
     expect((await listarContagens(pastor, {})).itens[0].totalPix.toFixed(2)).toBe("62.60");
   });
 
-  it("contagem só de Pix é aceita; com esperado em espécie exige explicar a falta", async () => {
+  it("contagem só de Pix é aceita e lança o total do Pix", async () => {
     const dados = { modo: "CULTO" as const, contaId: caixa.id, data: "10/03/2026", itens: [], pix: ["30,00"] };
-    const semEsperado = await registrarContagem(tesoureiro, dados);
-    expect(semEsperado.totalContado.toFixed(2)).toBe("0.00");
-    expect(semEsperado.diferenca.toFixed(2)).toBe("0.00");
+    const c = await registrarContagem(tesoureiro, dados);
+    expect(c.totalContado.toFixed(2)).toBe("0.00");
+    expect(c.totalPix.toFixed(2)).toBe("30.00");
 
-    await criarLancamento(tesoureiro, lanc({ valor: "10,00" }));
-    const e = await falha(registrarContagem(tesoureiro, dados));
-    expect({ campo: e.campo, regra: e.regra }).toEqual({ campo: "observacao", regra: "obrigatorio_divergencia" });
+    const lancamento = await prisma.lancamento.findFirstOrThrow({
+      where: { categoriaId: ofertaCulto.id, contaId: caixa.id },
+    });
+    expect(lancamento.valor.toFixed(2)).toBe("30.00");
   });
 
   it("valida os valores de Pix", async () => {
@@ -346,27 +294,31 @@ describe("registrarContagem", () => {
 });
 
 describe("listarContagens e obterContagem", () => {
-  it("lista 20 por página, mais recente primeiro, com nomes e data só no CULTO", async () => {
+  it("lista 20 por página, mais recente primeiro, com nomes e data", async () => {
     const um = await registrarContagem(tesoureiro, {
       modo: "CULTO",
       contaId: caixa.id,
       data: "10/03/2026",
-      observacao: "sobra",
+      observacao: "culto manhã",
       itens: [{ denominacaoCentavos: 200, quantidade: 1 }],
     });
     for (let i = 0; i < 20; i++) {
-      await registrarContagem(tesoureiro, { modo: "CAIXA", contaId: caixa.id, observacao: "x", itens: [{ denominacaoCentavos: 1, quantidade: i + 1 }] });
+      await registrarContagem(tesoureiro, {
+        modo: "CULTO",
+        contaId: caixa.id,
+        data: "10/03/2026",
+        observacao: "x",
+        itens: [{ denominacaoCentavos: 1, quantidade: i + 1 }],
+      });
     }
     const p1 = await listarContagens(pastor, {});
     expect(p1.total).toBe(21);
     expect(p1.itens).toHaveLength(20);
-    expect(p1.itens[0]).toMatchObject({ modo: "CAIXA", conta: "Caixa", criadoPor: "tes", data: null });
+    expect(p1.itens[0]).toMatchObject({ modo: "CULTO", conta: "Caixa", criadoPor: "tes", data: "10/03/2026" });
     expect(p1.itens[0].totalContado.toFixed(2)).toBe("0.20");
     const p2 = await listarContagens(pastor, { pagina: 2 });
     expect(p2.itens).toHaveLength(1);
     expect(p2.itens[0]).toMatchObject({ id: um.id, modo: "CULTO", data: "10/03/2026", conta: "Caixa", criadoPor: "tes" });
-    expect(p2.itens[0].esperado.toFixed(2)).toBe("0.00");
-    expect(p2.itens[0].diferenca.toFixed(2)).toBe("2.00");
   });
 
   it("filtra por conta e período", async () => {
@@ -384,14 +336,22 @@ describe("listarContagens e obterContagem", () => {
       modo: "CULTO",
       contaId: caixa.id,
       data: "10/03/2026",
-      observacao: "sobra",
+      observacao: "oferta noite",
       itens: [
         { denominacaoCentavos: 5, quantidade: 3 },
         { denominacaoCentavos: 5000, quantidade: 2 },
       ],
     });
     const d = await obterContagem(pastor, c.id);
-    expect(d).toMatchObject({ id: c.id, modo: "CULTO", conta: "Caixa", contaId: caixa.id, criadoPor: "tes", data: "10/03/2026", observacao: "sobra" });
+    expect(d).toMatchObject({
+      id: c.id,
+      modo: "CULTO",
+      conta: "Caixa",
+      contaId: caixa.id,
+      criadoPor: "tes",
+      data: "10/03/2026",
+      observacao: "oferta noite",
+    });
     expect(d.totalContado.toFixed(2)).toBe("100.15");
     expect(d.itens.map((i) => [i.denominacaoCentavos, i.quantidade, i.rotulo, i.subtotal.toFixed(2)])).toEqual([
       [5000, 2, "R$ 50,00", "100.00"],

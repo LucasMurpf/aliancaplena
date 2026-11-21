@@ -3,11 +3,8 @@ import {
   calcularTotalCentavos,
   contaPadraoId,
   DENOMINACOES_CLIENTE,
-  descreverDiferenca,
   destinoErroContagem,
   formatarCentavos,
-  MSG_ESPERADO_MUDOU,
-  observacaoParaEnvio,
   somarPixCentavos,
   valorDigitadoParaCentavos,
 } from "@/lib/calculadora";
@@ -80,19 +77,7 @@ describe("formatarCentavos", () => {
   });
 });
 
-describe("descreverDiferenca", () => {
-  it("zero confere", () => {
-    expect(descreverDiferenca(0)).toEqual({ texto: "Confere", estado: "ok" });
-  });
-  it("negativo falta", () => {
-    expect(descreverDiferenca(-3050)).toEqual({ texto: "Faltam R$ 30,50", estado: "falta" });
-  });
-  it("positivo sobra", () => {
-    expect(descreverDiferenca(150000)).toEqual({ texto: "Sobram R$ 1.500,00", estado: "sobra" });
-  });
-});
-
-describe("contaPadraoId (spec §2)", () => {
+describe("contaPadraoId", () => {
   it("escolhe a primeira CAIXA mesmo que um banco venha antes", () => {
     const contas = [
       { id: "bb", tipo: "BANCO" },
@@ -107,30 +92,26 @@ describe("contaPadraoId (spec §2)", () => {
   });
 });
 
-describe("observacaoParaEnvio", () => {
-  it("só envia com diferença e texto", () => {
-    expect(observacaoParaEnvio("faltou troco", -500)).toBe("faltou troco");
-    expect(observacaoParaEnvio("sobrou", 100)).toBe("sobrou");
-    expect(observacaoParaEnvio("antiga", 0)).toBeUndefined();
-    expect(observacaoParaEnvio("   ", -500)).toBeUndefined();
-  });
-});
-
 describe("destinoErroContagem", () => {
   const mapa = { contaId: "conta" };
   it("campo visível recebe o erro", () => {
-    expect(destinoErroContagem({ campo: "observacao", regra: "obrigatorio_divergencia", erro: "x" }, ["conta", "observacao"], mapa)).toEqual({ campo: "observacao", mensagem: "x" });
-    expect(destinoErroContagem({ campo: "contaId", erro: "conta ruim" }, ["conta"], mapa)).toEqual({ campo: "conta", mensagem: "conta ruim" });
-  });
-  it("observação invisível (esperado mudou) vira erro geral com a mensagem própria", () => {
-    expect(destinoErroContagem({ campo: "observacao", regra: "obrigatorio_divergencia", erro: "Explique" }, ["conta", "data"], mapa)).toEqual({
-      campo: null,
-      mensagem: MSG_ESPERADO_MUDOU,
+    expect(destinoErroContagem({ campo: "contaId", erro: "conta ruim" }, ["conta"], mapa)).toEqual({
+      campo: "conta",
+      mensagem: "conta ruim",
     });
-    expect(MSG_ESPERADO_MUDOU).toBe("O valor esperado mudou (alguém lançou algo agora). Confira a diferença e informe a observação.");
+    expect(destinoErroContagem({ campo: "pix", erro: "Pix inválido" }, ["conta", "pix"], mapa)).toEqual({
+      campo: "pix",
+      mensagem: "Pix inválido",
+    });
   });
-  it("outro campo invisível mantém a mensagem do servidor como geral", () => {
-    expect(destinoErroContagem({ campo: "data", erro: "Data inválida" }, ["conta"], mapa)).toEqual({ campo: null, mensagem: "Data inválida" });
-    expect(destinoErroContagem({ erro: "Falhou" }, ["conta"], mapa)).toEqual({ campo: null, mensagem: "Falhou" });
+  it("campo invisível ou sem campo vira erro geral com a mensagem do servidor", () => {
+    expect(destinoErroContagem({ campo: "data", erro: "Data inválida" }, ["conta"], mapa)).toEqual({
+      campo: null,
+      mensagem: "Data inválida",
+    });
+    expect(destinoErroContagem({ erro: "Falhou" }, ["conta"], mapa)).toEqual({
+      campo: null,
+      mensagem: "Falhou",
+    });
   });
 });

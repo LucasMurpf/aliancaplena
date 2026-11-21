@@ -1,4 +1,4 @@
-// Lógica pura da calculadora de cédulas no navegador (sem Prisma). Só inteiros em centavos.
+// Lógica pura da calculadora de ofertas no navegador (sem Prisma). Só inteiros em centavos.
 import { destinoDoErro } from "./form-lancamento";
 
 export type DenominacaoCliente = { centavos: number; rotulo: string; tipo: "cedula" | "moeda" };
@@ -50,31 +50,12 @@ export function formatarCentavos(n: number): string {
   return `${negativo ? "-" : ""}R$ ${inteiro},${centavos}`;
 }
 
-export type EstadoDiferenca = "ok" | "falta" | "sobra";
-
-export function descreverDiferenca(diferencaCentavos: number): { texto: string; estado: EstadoDiferenca } {
-  if (diferencaCentavos === 0) return { texto: "Confere", estado: "ok" };
-  if (diferencaCentavos < 0) return { texto: `Faltam ${formatarCentavos(-diferencaCentavos)}`, estado: "falta" };
-  return { texto: `Sobram ${formatarCentavos(diferencaCentavos)}`, estado: "sobra" };
-}
-
 /** Conta padrão da contagem: a primeira do tipo CAIXA (ordem recebida); sem CAIXA, a primeira; sem contas, "". */
 export function contaPadraoId(contas: readonly { id: string; tipo: string }[]): string {
   return (contas.find((c) => c.tipo === "CAIXA") ?? contas[0])?.id ?? "";
 }
 
-export const MSG_ESPERADO_MUDOU = "O valor esperado mudou (alguém lançou algo agora). Confira a diferença e informe a observação.";
-
-/** A observação só vale quando há diferença na tela; com "Confere" nada é enviado. */
-export function observacaoParaEnvio(observacao: string, diferencaCentavos: number): string | undefined {
-  const o = observacao.trim();
-  return diferencaCentavos !== 0 && o ? observacao : undefined;
-}
-
-/**
- * Para onde vai o erro do registro: no campo, se ele está visível; senão, mensagem geral.
- * Divergência que a tela não mostrava (esperado mudou) ganha a mensagem própria.
- */
+/** Para onde vai o erro do registro: no campo, se ele está visível; senão, mensagem geral. */
 export function destinoErroContagem(
   r: { campo?: string; regra?: string; erro: string },
   camposVisiveis: readonly string[],
@@ -82,6 +63,5 @@ export function destinoErroContagem(
 ): { campo: string | null; mensagem: string } {
   const campo = destinoDoErro(r.campo, camposVisiveis, mapa);
   if (campo) return { campo, mensagem: r.erro };
-  if (r.regra === "obrigatorio_divergencia") return { campo: null, mensagem: MSG_ESPERADO_MUDOU };
   return { campo: null, mensagem: r.erro };
 }

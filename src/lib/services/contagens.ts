@@ -1,5 +1,5 @@
-// Calculadora de cédulas: conferência de culto e de caixa (registra; não cria lançamento).
-import { ModoContagem, Prisma, StatusLancamento, TipoMovimento } from "@prisma/client";
+// Contagem de ofertas do culto: soma espécie + Pix, registra a contagem e cria o lançamento de entrada.
+import { ModoContagem, Prisma, TipoMovimento } from "@prisma/client";
 import type { ContagemCaixa } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
@@ -10,14 +10,14 @@ import { NaoEncontrado, RegraDeNegocio, Validacao } from "@/lib/erros";
 import { registrarLog } from "@/lib/log";
 import { PAGINA_MAXIMA } from "@/lib/paginacao";
 import { rastrearServidor } from "./metricas";
-import { saldoDaConta } from "./resumo";
+import { criarLancamento } from "./lancamentos";
 import { esquemaDataOpcional, esquemaId, esquemaTextoOpcional, esquemaValor, validar } from "./comum";
 
+export const CATEGORIA_OFERTA_CULTO = "Oferta de Culto";
 export const MSG_CONTAGEM_NAO_ENCONTRADA = "Contagem não encontrada";
 export const MSG_SEM_QUANTIDADE = "Informe ao menos uma quantidade ou um Pix";
-export const MSG_PIX_ACIMA_LIMITE = "A soma dos Pix passou do limite permitido";
+export const MSG_VALOR_ACIMA_LIMITE = "O valor total passou do limite permitido";
 export const PIX_MAXIMOS = 500;
-export const MSG_OBSERVACAO_DIVERGENCIA = "Explique a diferença na observação";
 export const ITENS_POR_PAGINA_CONTAGENS = 20;
 export const QUANTIDADE_MAXIMA = 100_000;
 
@@ -50,9 +50,7 @@ export type ContagemListada = {
   modo: ModoContagem;
   contaId: string;
   conta: string;
-  /** dd/mm/aaaa no CULTO; null no CAIXA (a conferência é do saldo no momento). */
   data: string | null;
-  /** Total em espécie (cédulas e moedas): é o que se compara com o esperado. */
   totalContado: Prisma.Decimal;
   totalPix: Prisma.Decimal;
   esperado: Prisma.Decimal;
@@ -127,10 +125,10 @@ const esquemaFiltro = z.object({
     .default(1),
 });
 
-/** CULTO: a data informada (padrão hoje, nunca futura). CAIXA: sempre hoje. */
-function dataDaContagem(modo: ModoContagem, data: Date | undefined): Date {
+/** Data da oferta: data informada (padrão hoje, nunca futura). */
+function dataDaContagem(data: Date | undefined): Date {
   const hoje = hojeSP();
-  if (modo === ModoContagem.CAIXA || !data) return hoje;
+  if (!data) return hoje;
   if (data > hoje) throw new Validacao("A data não pode ser futura", { campo: "data", regra: "futura" });
   return data;
 }
@@ -138,38 +136,16 @@ function dataDaContagem(modo: ModoContagem, data: Date | undefined): Date {
 // --------------------------------------------------------------- Cálculo
 
 const somarItens = (itens: ItemContagem[]) =>
-  itens.reduce(
-    (acc, i) => acc.add(new Prisma.Decimal(i.denominacaoCentavos).mul(i.quantidade)),
-    new Prisma.Decimal(0),
-  ).div(100);
+  itens
+    .reduce(
+      (acc, i) => acc.add(new Prisma.Decimal(i.denominacaoCentavos).mul(i.quantidade)),
+      new Prisma.Decimal(0),
+    )
+    .div(100);
 
 /** Total em reais. Puro; quantidades inteiras de 0 a 100000, denominações da lista, sem repetição. */
 export function calcularTotal(itens: ItemContagem[]): Prisma.Decimal {
   return somarItens(validar(z.object({ itens: esquemaItens }), { itens }).itens);
-}
-
-async function esperadoNa(
-  db: Prisma.TransactionClient | typeof prisma,
-  modo: ModoContagem,
-  contaId: string,
-  data: Date,
-): Promise<Prisma.Decimal> {
-  if (modo === ModoContagem.CAIXA) return saldoDaConta(db, contaId);
-  const r = await db.lancamento.aggregate({
-    where: { contaId, tipo: TipoMovimento.ENTRADA, status: StatusLancamento.REALIZADO, dataRealizacao: data },
-    _sum: { valor: true },
-  });
-  return r._sum.valor ?? new Prisma.Decimal(0);
-}
-
-/** CULTO: Σ entradas REALIZADAS da conta no dia. CAIXA: saldo atual da conta. */
-export async function valorEsperado(ator: UsuarioAtual | null, d: DadosEsperado): Promise<Prisma.Decimal> {
-  exigir(ator, "financeiro.ver");
-  const v = validar(esquemaEsperado, d, { campos: CAMPOS_FORM });
-  const data = dataDaContagem(v.modo, v.data);
-  const conta = await prisma.conta.findUnique({ where: { id: v.contaId }, select: { id: true } });
-  if (!conta) throw new NaoEncontrado("Conta não encontrada");
-  return esperadoNa(prisma, v.modo, v.contaId, data);
 }
 
 // ------------------------------------------------------------- Registro
@@ -177,27 +153,38 @@ export async function valorEsperado(ator: UsuarioAtual | null, d: DadosEsperado)
 export async function registrarContagem(ator: UsuarioAtual | null, d: DadosContagem): Promise<ContagemCaixa> {
   const quem = exigir(ator, "financeiro.lancar");
   const v = validar(esquemaContagem, d, { campos: CAMPOS_FORM });
-  const data = dataDaContagem(v.modo, v.data);
+  const data = dataDaContagem(v.data);
   const itens = v.itens.filter((i) => i.quantidade > 0);
   const pix = v.pix ?? [];
-  if (itens.length === 0 && pix.length === 0) throw new Validacao(MSG_SEM_QUANTIDADE, { campo: "itens", regra: "obrigatorio" });
+  if (itens.length === 0 && pix.length === 0) {
+    throw new Validacao(MSG_SEM_QUANTIDADE, { campo: "itens", regra: "obrigatorio" });
+  }
+
   const totalContado = somarItens(itens);
   const totalPix = pix.reduce((acc, p) => acc.add(p), new Prisma.Decimal(0));
-  if (totalPix.gt(VALOR_MAXIMO)) throw new Validacao(MSG_PIX_ACIMA_LIMITE, { campo: "pix", regra: "acima_limite" });
+  const totalOferta = totalContado.add(totalPix);
+
+  if (totalPix.gt(VALOR_MAXIMO) || totalOferta.gt(VALOR_MAXIMO)) {
+    throw new Validacao(MSG_VALOR_ACIMA_LIMITE, { campo: "pix", regra: "acima_limite" });
+  }
+
+  const categoriaOferta = await prisma.categoria.findFirst({
+    where: { nome: CATEGORIA_OFERTA_CULTO, tipo: TipoMovimento.ENTRADA, ativa: true },
+    select: { id: true },
+  });
+  if (!categoriaOferta) {
+    throw new RegraDeNegocio(`Categoria "${CATEGORIA_OFERTA_CULTO}" não encontrada ou inativa`, {
+      regra: "categoria_oferta_ausente",
+    });
+  }
+
+  const dataBR = formatarDataBR(data);
+  const valorFormatadoBR = totalOferta.toFixed(2).replace(".", ",");
 
   return prisma.$transaction(async (tx) => {
     const conta = await tx.conta.findUnique({ where: { id: v.contaId }, select: { ativa: true } });
     if (!conta) throw new NaoEncontrado("Conta não encontrada");
     if (!conta.ativa) throw new RegraDeNegocio("Conta inativa", { campo: "conta", regra: "inativo" });
-
-    // O esperado é gravado agora: lançamentos posteriores não mudam esta contagem.
-    // A diferença compara só a espécie: o Pix não vira lançamento e fica à parte.
-    const esperado = await esperadoNa(tx, v.modo, v.contaId, data);
-    const diferenca = totalContado.sub(esperado);
-    const divergente = !diferenca.isZero();
-    if (divergente && !v.observacao) {
-      throw new Validacao(MSG_OBSERVACAO_DIVERGENCIA, { campo: "observacao", regra: "obrigatorio_divergencia" });
-    }
 
     const c = await tx.contagemCaixa.create({
       data: {
@@ -206,22 +193,34 @@ export async function registrarContagem(ator: UsuarioAtual | null, d: DadosConta
         data,
         totalContado,
         totalPix,
-        esperado,
-        diferenca,
+        esperado: totalOferta,
+        diferenca: new Prisma.Decimal(0),
         observacao: v.observacao ?? null,
         criadoPorId: quem.id,
         itens: { create: itens.map((i) => ({ denominacaoCentavos: i.denominacaoCentavos, quantidade: i.quantidade })) },
         pix: { create: pix.map((valor, ordem) => ({ ordem, valor })) },
       },
     });
+
+    await criarLancamento(quem, {
+      tipo: TipoMovimento.ENTRADA,
+      valor: valorFormatadoBR,
+      categoriaId: categoriaOferta.id,
+      contaId: v.contaId,
+      descricao: v.observacao || `${CATEGORIA_OFERTA_CULTO} (${dataBR})`,
+      dataVencimento: dataBR,
+      realizado: true,
+      dataRealizacao: dataBR,
+    });
+
     await registrarLog(tx, {
       usuarioId: quem.id,
       entidade: "Contagem",
       entidadeId: c.id,
       acao: "REGISTROU_CONTAGEM",
-      valorNovo: `Espécie ${formatarBRL(totalContado)} · Pix ${formatarBRL(totalPix)} · Esperado ${formatarBRL(esperado)} · Diferença ${formatarBRL(diferenca)}`,
+      valorNovo: `Espécie ${formatarBRL(totalContado)} · Pix ${formatarBRL(totalPix)} · Total lançado ${formatarBRL(totalOferta)}`,
     });
-    await rastrearServidor(tx, quem, "contagem_registrada", { modo: v.modo, divergente });
+    await rastrearServidor(tx, quem, "contagem_registrada", { modo: v.modo, divergente: false });
     return c;
   });
 }
